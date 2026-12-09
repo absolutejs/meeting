@@ -29,7 +29,7 @@
     },
     "./manifest.json": "./dist/manifest.json"
   },
-  "license": "BSL-1.1",
+  "license": "BUSL-1.1",
   "author": "Alex Kahn",
   "absolutejs": {
     "manifestContract": 2
