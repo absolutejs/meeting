@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { Type } from "typebox";
 import { manifest } from "../src/manifest";
 
 describe("Meeting manifest", () => {
@@ -18,5 +19,21 @@ describe("Meeting manifest", () => {
       idField: "sessionId",
       type: "active-meeting",
     });
+  });
+
+  test("builds its schemas with typebox 1.x so manifest 0.10 recognises them", () => {
+    expect(Type.IsObject(manifest.settings)).toBe(true);
+    for (const implementation of manifest.implements) {
+      expect({
+        contract: implementation.contract,
+        isObject: Type.IsObject(implementation.settings),
+      }).toEqual({ contract: implementation.contract, isObject: true });
+    }
+    for (const [name, tool] of Object.entries(manifest.tools)) {
+      expect({
+        name,
+        typebox: Type.IsObject(tool.input) || Type.IsUnion(tool.input),
+      }).toEqual({ name, typebox: true });
+    }
   });
 });
