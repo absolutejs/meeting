@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { expect, test } from "bun:test";
 import type { STTAdapter } from "@absolutejs/voice";
 import {
@@ -262,4 +263,36 @@ test("unattributed audio never inherits a named speaker from another channel", a
   f.channels[1]!.send("Unknown speaker");
   expect(f.meeting.getTranscript()[0]!.participant).toBeUndefined();
   await f.meeting.stop();
+});
+
+test("turn and end listeners retain their subscription context across adapter callbacks", async () => {
+  const scope = new AsyncLocalStorage<string>();
+  const { meeting, emit, channels } = await transcriptionFixture();
+  const observed: string[] = [];
+  const remember = (event: string) => {
+    observed.push(event + ":" + scope.getStore());
+  };
+  const turn = () => remember("turn");
+  scope.run("subscriber", () => {
+    meeting.on("turn", turn);
+    meeting.on("turn", turn);
+    meeting.on("end", () => remember("end"));
+  });
+  const unsubscribe = scope.run("removed", () =>
+    meeting.on("turn", () => remember("removed")),
+  );
+  unsubscribe();
+  scope.run("second", () => meeting.on("turn", () => remember("second")));
+  await scope.run("adapter", async () => {
+    emit("audio", { chunk: new Uint8Array([1, 0]) });
+    await Bun.sleep(5);
+    channels[0]!.send("Hello referee");
+    await meeting.stop();
+    expect(scope.getStore()).toBe("adapter");
+  });
+  expect(observed).toEqual([
+    "turn:subscriber",
+    "second:second",
+    "end:subscriber",
+  ]);
 });
