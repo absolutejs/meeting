@@ -1,6 +1,10 @@
 import type { CreateMeetingOptions, MeetingSession } from "./meeting";
 import { createMeeting } from "./meeting";
+import { recordMeetingFailure } from "./healthLog";
 import type { MeetingSource } from "./source";
+
+/* How long a failed join waits for the adapter to clean up. */
+const CLEANUP_MS = 5_000;
 
 export type MeetingSourceFactoryInput = {
   /** Stable host-owned identity used for tracing, idempotency, and storage. */
@@ -77,7 +81,12 @@ export const createMeetingManager = (
     }
 
     const create = (async () => {
-      const source = await options.source(input);
+      const source = await (async () => options.source(input))().catch(
+        (error: unknown) => {
+          recordMeetingFailure("join", "join", error);
+          throw error;
+        },
+      );
       const meeting = await createMeeting({
         ...(options.languageStrategy !== undefined
           ? { languageStrategy: options.languageStrategy }
@@ -102,6 +111,15 @@ export const createMeetingManager = (
         await meeting.start();
       } catch (error) {
         active.delete(input.sessionId);
+        // A half-made join may have left a connection or a bot behind.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          meeting.stop("start-failed").catch(() => undefined),
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, CLEANUP_MS);
+          }),
+        ]);
+        clearTimeout(timer);
         throw error;
       }
 
@@ -123,7 +141,13 @@ export const createMeetingManager = (
     stop: async (sessionId, reason) => {
       const managed = active.get(sessionId);
       if (managed === undefined) return false;
-      await managed.meeting.stop(reason);
+      try {
+        await managed.meeting.stop(reason);
+      } catch (error) {
+        // Still in the call: keep it, so stopping can be tried again.
+        active.set(sessionId, managed);
+        throw error;
+      }
       active.delete(sessionId);
       return true;
     },
