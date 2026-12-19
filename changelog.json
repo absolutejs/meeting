@@ -5,6 +5,19 @@
 		{
 			"changes": [
 				{
+					"kind": "fixed",
+					"summary": "The health checks judge a busy app by its real share of failures. Successes were thinned out before they were counted, so an app where a few in a hundred failed could show as failing. Under 1% now passes.",
+					"symbols": [
+						"createMeetingHealthChecks"
+					]
+				}
+			],
+			"date": "2026-12-19",
+			"version": "0.0.1-beta.17"
+		},
+		{
+			"changes": [
+				{
 					"kind": "added",
 					"summary": "`@absolutejs/meeting/health`: described health checks for `@absolutejs/health`, covering joining, staying in, transcribing, hearing, speaking in and leaving meetings, and your own event handlers. Nothing to wire.",
 					"symbols": [
