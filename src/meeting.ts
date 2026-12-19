@@ -8,6 +8,12 @@ import {
   type VoiceScribeSession,
 } from "@absolutejs/voice";
 import { createEmitter } from "./emitter";
+import {
+  recordMeetingFailure,
+  recordMeetingProblem,
+  recordMeetingSuccess,
+  watchMeeting,
+} from "./healthLog";
 import type {
   ChatMessage,
   MeetingCapabilities,
@@ -82,6 +88,57 @@ export type CreateMeetingOptions = {
   phraseHints?: VoicePhraseHint[];
 };
 
+const asError = (error: unknown) =>
+  error instanceof Error ? error : new Error(String(error));
+
+/* A speech connection that drops is reopened after half a second, then after
+ * twice as long each time, up to half a minute. */
+const REOPEN_MS = 500;
+const REOPEN_MAX_MS = 30_000;
+/* Time for a speech connection to hand over its last words. */
+const CLOSE_TIMEOUT_MS = 15_000;
+/* Enough sound without a word, or time without sound, to mean something. */
+const LOUD_WITHOUT_WORDS_MS = 2 * 60_000;
+const SILENT_MEETING_MS = 2 * 60_000;
+/* Speech is well above this, a quiet microphone well below. */
+const LOUD_RMS = 500;
+const SAMPLE_EVERY = 16;
+const NORMAL_CLOSE = 1000;
+/* End reasons the adapters give when the call went on without the bot. */
+const DROPPED = /unrecovered|fatal|disconnected/iu;
+
+const isLoud = (chunk: ArrayBuffer | ArrayBufferView) => {
+  const view =
+    chunk instanceof ArrayBuffer
+      ? new DataView(chunk)
+      : new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  let sum = 0;
+  let samples = 0;
+  for (let at = 0; at + 1 < view.byteLength; at += 2 * SAMPLE_EVERY) {
+    sum += view.getInt16(at, true) ** 2;
+    samples += 1;
+  }
+
+  return samples > 0 && Math.sqrt(sum / samples) > LOUD_RMS;
+};
+
+const within = async (work: Promise<unknown>, ms: number, what: string) => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      work,
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`${what} timed out after ${ms} ms`)),
+          ms,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
 /**
  * Wire a meeting source (any platform) to the voice scribe: audio flows
  * source → scribe → diarized turns; the participant roster from the source is
@@ -98,15 +155,34 @@ export const createMeeting = async (
     closing = false,
     finished = false;
   let finishPromise: Promise<void> | undefined;
-  const { emit, on } = createEmitter<MeetingEventMap>([
-    "chat",
-    "end",
-    "endOfTurn",
-    "error",
-    "participant",
-    "turn",
-  ]);
-  type Stream = { ready: Promise<VoiceScribeSession>; pending: Promise<void> };
+  let joinedAt: number | undefined;
+  let heard = false;
+  let leaving = false;
+  let leaveError: Error | undefined;
+  const bytesPerMs =
+    (options.source.format.sampleRateHz *
+      options.source.format.channels *
+      (options.source.format.encoding === "pcm_s16le" ? 2 : 1)) /
+    1_000;
+  const { emit, has, on } = createEmitter<MeetingEventMap>(
+    ["chat", "end", "endOfTurn", "error", "participant", "turn"],
+    (event, error) => {
+      recordMeetingProblem("handlers", String(event), "error");
+      // The app's own code broke: say so where it listens for errors.
+      if (event !== "error" && has("error"))
+        emit("error", { error: asError(error) });
+      else
+        console.error(`A meeting "${String(event)}" listener failed:`, error);
+    },
+    (event) => recordMeetingSuccess("handlers", String(event)),
+  );
+  type Stream = {
+    ready: Promise<VoiceScribeSession>;
+    pending: Promise<void>;
+    dropped: boolean;
+    loudMs: number;
+  };
+  const reopen = new Map<string | undefined, { at: number; waitMs: number }>();
   // Participant IDs bind separate audio channels to their own STT stream.
   // Delayed results never inherit whichever participant spoke most recently.
   // Sources without participant attribution retain a separate mixed stream.
@@ -115,7 +191,7 @@ export const createMeeting = async (
     const existing = streams.get(participantId);
     if (existing) return existing;
     const offset = Date.now() - beganAt;
-    const ready = (async () => {
+    const opening = async () => {
       const scribe = await createVoiceScribe({
         format: options.source.format,
         languageStrategy: options.languageStrategy,
@@ -148,6 +224,10 @@ export const createMeeting = async (
       };
       scribe.on("turn", ({ turn }) => {
         if (finished) return;
+        stream.loudMs = 0;
+        reopen.delete(participantId);
+        recordMeetingSuccess("transcription", "speech");
+        recordMeetingSuccess("hearing", "meeting");
         const value = resolve(turn);
         transcript.push(value);
         emit("turn", { turn: value });
@@ -160,29 +240,101 @@ export const createMeeting = async (
         /* Older voice scribes still emit finalized turns. */
       }
       scribe.on("error", (event) => {
-        if (!finished) emit("error", event);
+        // One it can't come back from may not be followed by a close.
+        if (event.recoverable === false && !closing && !stream.dropped)
+          drop(participantId, stream, event.error);
+        else if (!finished) emit("error", event);
+      });
+      scribe.on("close", ({ code, reason }) => {
+        // A normal close mid-call (a provider's time limit) isn't a failure,
+        // but the call still needs a new connection.
+        drop(
+          participantId,
+          stream,
+          code === NORMAL_CLOSE
+            ? undefined
+            : new Error(
+                `The speech connection closed${code ? ` (${code})` : ""}${reason ? `: ${reason}` : ""}`,
+              ),
+        );
       });
       return scribe;
-    })();
-    const stream = { ready, pending: Promise.resolve() };
+    };
+    const stream: Stream = {
+      dropped: false,
+      loudMs: 0,
+      pending: Promise.resolve(),
+      // Started a tick later, so a provider that calls back at once finds
+      // the stream in place.
+      ready: Promise.resolve().then(opening),
+    };
+    // Whoever awaits it handles the failure; nobody may be, yet.
+    stream.ready.catch(() => undefined);
     streams.set(participantId, stream);
     return stream;
+  };
+  /* Give up on a speech connection. The next audio opens a new one. */
+  const drop = (
+    participantId: string | undefined,
+    stream: Stream,
+    error?: unknown,
+  ) => {
+    if (stream.dropped || closing) return;
+    stream.dropped = true;
+    if (streams.get(participantId) === stream) streams.delete(participantId);
+    const waitMs = reopen.get(participantId)?.waitMs ?? REOPEN_MS;
+    reopen.set(participantId, {
+      at: Date.now() + waitMs,
+      waitMs: Math.min(waitMs * 2, REOPEN_MAX_MS),
+    });
+    void stream.ready
+      .then((scribe) => scribe.close("dropped"))
+      .catch(() => undefined);
+    if (error === undefined) return;
+    recordMeetingFailure("transcription", "speech", error);
+    emit("error", { error: asError(error) });
+  };
+  const listen = (stream: Stream, chunk: ArrayBuffer | ArrayBufferView) => {
+    heard = true;
+    if (
+      options.source.format.encoding !== "pcm_s16le" ||
+      stream.loudMs >= LOUD_WITHOUT_WORDS_MS ||
+      !isLoud(chunk)
+    )
+      return;
+    stream.loudMs += chunk.byteLength / bytesPerMs;
+    if (stream.loudMs >= LOUD_WITHOUT_WORDS_MS)
+      recordMeetingProblem("hearing", "meeting", "deaf");
   };
   const unsubscribe: (() => void)[] = [];
   const finalize = (reason?: string): Promise<void> => {
     if (finishPromise) return finishPromise;
     closing = true;
     for (const off of unsubscribe) off();
+    if (joinedAt !== undefined) {
+      if (!leaving && reason !== undefined && DROPPED.test(reason))
+        recordMeetingProblem("calls", "call", "error");
+      else recordMeetingSuccess("calls", "call");
+      if (!heard && Date.now() - joinedAt >= SILENT_MEETING_MS)
+        recordMeetingProblem("hearing", "meeting", "no-audio");
+    }
     finishPromise = (async () => {
       await Promise.all(
         [...streams.values()].map(async (stream) => {
-          await stream.pending;
+          // A connection that never opens or never closes can't hold back
+          // the transcript everyone is waiting for.
           try {
-            await (await stream.ready).close(reason);
+            await within(
+              (async () => {
+                await stream.pending;
+                await (await stream.ready).close(reason);
+              })(),
+              CLOSE_TIMEOUT_MS,
+              "Closing the speech connection",
+            );
           } catch (error) {
-            emit("error", {
-              error: error instanceof Error ? error : new Error(String(error)),
-            });
+            recordMeetingFailure("transcription", "speech", error);
+            emit("error", { error: asError(error) });
           }
         }),
       );
@@ -194,19 +346,18 @@ export const createMeeting = async (
   unsubscribe.push(
     options.source.on("audio", ({ chunk, participant }) => {
       if (closing) return;
+      if (Date.now() < (reopen.get(participant)?.at ?? 0)) return;
       const stream = streamFor(participant);
+      listen(stream, chunk);
       // Keep frames in order while the STT connection opens, too.
       stream.pending = stream.pending
         .then(async () => {
+          if (stream.dropped) return;
           const scribe = await stream.ready;
           await scribe.send(chunk);
           audioBytes += chunk.byteLength;
         })
-        .catch((error) =>
-          emit("error", {
-            error: error instanceof Error ? error : new Error(String(error)),
-          }),
-        );
+        .catch((error) => drop(participant, stream, error));
     }),
     options.source.on("participant", ({ participant, status }) => {
       if (status !== "left") participants.set(participant.id, participant);
@@ -216,7 +367,11 @@ export const createMeeting = async (
     options.source.on("end", ({ reason }) => {
       void finalize(reason);
     }),
-    options.source.on("error", ({ error }) => emit("error", { error })),
+    options.source.on("error", ({ error }) => {
+      // Adapters report a failed leave as an event, not a rejection.
+      if (leaving) leaveError ??= asError(error);
+      emit("error", { error });
+    }),
   );
 
   const capabilities: MeetingCapabilities = options.source.capabilities ?? {
@@ -228,11 +383,7 @@ export const createMeeting = async (
     capabilities,
     getParticipants: () => [...participants.values()],
     getTranscript: () => [...transcript],
-    getTranscriptionSeconds: () =>
-      audioBytes /
-      (options.source.format.sampleRateHz *
-        options.source.format.channels *
-        (options.source.format.encoding === "pcm_s16le" ? 2 : 1)),
+    getTranscriptionSeconds: () => audioBytes / (bytesPerMs * 1_000),
     on,
     sendChat: async (text, opts) => {
       if (!options.source.sendChat) {
@@ -240,7 +391,8 @@ export const createMeeting = async (
           "meeting.sendChat: this source does not implement sendChat() — the bot can't post to the call chat",
         );
       }
-      await options.source.sendChat(text, opts);
+      const { source } = options;
+      await watchMeeting("output", "chat", () => source.sendChat?.(text, opts));
     },
     speak: async (audio) => {
       if (!options.source.speak) {
@@ -248,19 +400,41 @@ export const createMeeting = async (
           "meeting.speak: this source does not implement speak() — the bot can't play audio into the call",
         );
       }
-      await options.source.speak(audio);
+      const { source } = options;
+      await watchMeeting("output", "speech", () => source.speak?.(audio));
     },
     stopSpeaking: async () => {
       // Barge-in: cut the bot's in-progress speech. No-op for sources that
       // can't inject (or stop) audio.
-      await options.source.stopSpeaking?.();
+      if (!options.source.stopSpeaking) return;
+      const { source } = options;
+      await watchMeeting("output", "interrupt", () => source.stopSpeaking?.());
     },
-    start: () => options.source.start(),
+    start: async () => {
+      await watchMeeting("join", "join", () => options.source.start());
+      joinedAt ??= Date.now();
+    },
     stop: async (reason) => {
       // Leave the call first (source emits "end" → finalize), then ensure
-      // finalize ran even if the source didn't emit (finalize is idempotent).
-      await options.source.stop(reason);
+      // finalize ran even if the source didn't emit, or couldn't leave:
+      // the transcript is delivered either way (finalize is idempotent).
+      leaving = true;
+      leaveError = undefined;
+      let failed: { error: unknown } | undefined;
+      const leave = async () => {
+        await options.source.stop(reason);
+        if (leaveError) throw leaveError;
+      };
+      // There is nothing to leave until it has joined.
+      await (
+        joinedAt === undefined
+          ? leave()
+          : watchMeeting("leaving", "leave", leave)
+      ).catch((error: unknown) => {
+        if (error !== leaveError) failed = { error };
+      });
       await finalize(reason);
+      if (failed) throw failed.error;
     },
   };
 };
