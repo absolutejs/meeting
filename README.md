@@ -102,7 +102,8 @@ const checker = createHealthChecker({
 | `meeting_leaving`       | team     | the assistant couldn't leave a call                                                         | 3 in a row                                                                            |
 | `meeting_handlers`      | team     | your code for a meeting event threw                                                         | 3 in a row for one event                                                              |
 
-Nothing to wire: meetings record as they run. An app with no meetings passes. A
+Nothing to wire: meetings record as they run. A single failure warns
+only while failures are at least 1% of what ran. An app with no meetings passes. A
 link that doesn't work, a Discord server that won't let the bot in, and things a
 platform can't do never count. Messages never hold names, links, words or error
 text.

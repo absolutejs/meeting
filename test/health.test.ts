@@ -6,7 +6,11 @@ import {
   type MeetingHealthCheckName,
   type MeetingHealthOptions,
 } from "../src/health";
-import { meetingFailureKind, recordMeetingProblem } from "../src/healthLog";
+import {
+  meetingFailureKind,
+  recordMeetingProblem,
+  recordMeetingSuccess,
+} from "../src/healthLog";
 import { createMeeting, createMeetingManager } from "../src";
 import type { MeetingSource } from "../src";
 
@@ -492,4 +496,18 @@ describe("speaking, leaving and handlers", () => {
     expect(kind("channelId is not a voice channel")).toBeNull();
     expect(kind("odd")).toBe("error");
   });
+});
+
+test("a busy app is judged by its share of failures, not by a few", async () => {
+  const work = (ok: boolean) =>
+    ok
+      ? recordMeetingSuccess("handlers", "turn")
+      : recordMeetingProblem("handlers", "turn", "error");
+  const status = async () => (await run("meeting_handlers")).status;
+  for (let index = 0; index < 4_000; index += 1) work(index % 400 !== 0);
+  expect(await status()).toBe("pass");
+  for (let index = 0; index < 1_000; index += 1) work(index % 5 !== 0);
+  expect(await status()).toBe("warn");
+  for (let index = 0; index < 20_000; index += 1) work(index % 3 === 0);
+  expect(await status()).toBe("fail");
 });

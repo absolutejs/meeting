@@ -34,13 +34,18 @@ export type MeetingHealthEvent = {
   ok: boolean;
 };
 
+type Outcomes = { failed: number; ok: number };
+
 type MeetingHealthLog = {
+  /** Every outcome by minute: events are spaced and capped, shares are not. */
+  counts: Map<string, Map<number, Outcomes>>;
   lastSuccess: Map<string, number>;
   series: Map<MeetingHealthSeries, MeetingHealthEvent[]>;
   waiting: Map<symbol, { series: MeetingHealthSeries; startedAt: number }>;
 };
 
-const RETENTION_MS = 60 * 60_000;
+const MINUTE = 60_000;
+const RETENTION_MS = 60 * MINUTE;
 const MAX_EVENTS = 500;
 const SUCCESS_SPACING_MS = 1_000;
 const STATE = Symbol.for("@absolutejs/meeting/health-log");
@@ -48,12 +53,14 @@ const STATE = Symbol.for("@absolutejs/meeting/health-log");
 const isLog = (value: unknown): value is MeetingHealthLog =>
   value instanceof Object &&
   Reflect.get(value, "series") instanceof Map &&
+  Reflect.get(value, "counts") instanceof Map &&
   Reflect.get(value, "waiting") instanceof Map;
 
 const sharedLog = () => {
   const existing: unknown = Reflect.get(globalThis, STATE);
   if (isLog(existing)) return existing;
   const fresh: MeetingHealthLog = {
+    counts: new Map(),
     lastSuccess: new Map(),
     series: new Map(),
     waiting: new Map(),
@@ -64,6 +71,20 @@ const sharedLog = () => {
 };
 
 const log = sharedLog();
+
+const count = (name: string, ok: boolean, when: number) => {
+  const minutes = log.counts.get(name) ?? new Map<number, Outcomes>();
+  log.counts.set(name, minutes);
+  const minute = Math.floor(when / MINUTE) * MINUTE;
+  let counts = minutes.get(minute);
+  if (!counts) {
+    counts = { failed: 0, ok: 0 };
+    minutes.set(minute, counts);
+    for (const at of minutes.keys())
+      if (at < when - RETENTION_MS) minutes.delete(at);
+  }
+  counts[ok ? "ok" : "failed"] += 1;
+};
 
 const append = (series: MeetingHealthSeries, event: MeetingHealthEvent) => {
   const events = log.series.get(series) ?? [];
@@ -80,6 +101,7 @@ export const recordMeetingSuccess = (
   when = Date.now(),
 ) => {
   const name = `${series}:${key}`;
+  count(name, true, when);
   const last = log.lastSuccess.get(name);
   if (last !== undefined && when - last < SUCCESS_SPACING_MS) return;
   log.lastSuccess.set(name, when);
@@ -146,6 +168,7 @@ export const recordMeetingProblem = (
   kind: MeetingFailureKind,
   when = Date.now(),
 ) => {
+  count(`${series}:${key}`, false, when);
   log.lastSuccess.delete(`${series}:${key}`);
   append(series, { at: when, key, kind, ok: false });
 };
@@ -185,11 +208,27 @@ export const meetingWaitingSince = (series: MeetingHealthSeries) =>
     .filter((call) => call.series === series)
     .map((call) => call.startedAt);
 
+export const meetingCounts = (
+  series: MeetingHealthSeries,
+  key: string,
+  since: number,
+) => {
+  const total: Outcomes = { failed: 0, ok: 0 };
+  for (const [minute, counts] of log.counts.get(`${series}:${key}`) ?? []) {
+    if (minute + MINUTE <= since) continue;
+    total.failed += counts.failed;
+    total.ok += counts.ok;
+  }
+
+  return total;
+};
+
 export const meetingHealthEvents = (series: MeetingHealthSeries) =>
   log.series.get(series) ?? [];
 
 /** Forget everything recorded, for tests. */
 export const clearMeetingHealthLog = () => {
+  log.counts.clear();
   log.lastSuccess.clear();
   log.series.clear();
   log.waiting.clear();

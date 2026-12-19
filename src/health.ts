@@ -17,6 +17,7 @@ import type {
   HealthStatus,
 } from "@absolutejs/health";
 import {
+  meetingCounts,
   meetingHealthEvents,
   meetingWaitingSince,
   type MeetingFailureKind,
@@ -68,6 +69,8 @@ const DEFAULT_STUCK_MS = 2 * MINUTE;
 const DEFAULT_FAIL_AFTER = 3;
 /* Half of the attempts failing is the app, even when others get through. */
 const BROKEN_SHARE = 0.5;
+/* Below this, a busy app is having ordinary failures. */
+const WARN_SHARE = 0.01;
 const ATTEMPTS_TO_JUDGE = 5;
 
 const REASONS: Partial<Record<MeetingFailureKind, string>> = {
@@ -164,11 +167,26 @@ export const createMeetingHealthChecks = (
     const stuck = meetingWaitingSince(series).filter(
       (startedAt) => now() - startedAt >= stuckAfterMs,
     ).length;
+    // Shares and totals come from every outcome, not the spaced-out events.
+    const totals = [...new Set(recent.map((event) => event.key))].map((key) =>
+      meetingCounts(series, key, now() - windowMs),
+    );
+    const failed = totals.reduce((sum, counts) => sum + counts.failed, 0);
+    const share = Math.max(
+      0,
+      ...totals
+        .filter((counts) => counts.failed + counts.ok >= ATTEMPTS_TO_JUDGE)
+        .map((counts) => counts.failed / (counts.failed + counts.ok)),
+    );
+    const few = totals.some(
+      (counts) =>
+        counts.failed > 0 && counts.failed + counts.ok < ATTEMPTS_TO_JUDGE,
+    );
     const observed = {
-      failures: failures.length,
+      failures: failed,
       failuresInRow: rows[0]?.length ?? 0,
       stuck,
-      successes: recent.length - failures.length,
+      successes: totals.reduce((sum, counts) => sum + counts.ok, 0),
       windowMs,
     };
     const lasting = rows.find((row) => isLasting(row.at(-1)));
@@ -185,19 +203,10 @@ export const createMeetingHealthChecks = (
         `${words.failed} ${plural(down.length, "time")} in a row${reason(down)}`,
         observed,
       );
-    if (failures.length > 0) {
-      const mostFail = split(recent).some((step) => {
-        const failed = step.filter((event) => !event.ok).length;
-
-        return (
-          step.length >= ATTEMPTS_TO_JUDGE &&
-          failed / step.length >= BROKEN_SHARE
-        );
-      });
-
+    if (failures.length > 0 && (few || share >= WARN_SHARE)) {
       return verdict(
-        mostFail ? "fail" : "warn",
-        `${words.failed} ${plural(failures.length, "time")} in the last ${windowMs / MINUTE} min${reason(failures)}`,
+        share >= BROKEN_SHARE ? "fail" : "warn",
+        `${words.failed} ${plural(failed, "time")} in the last ${windowMs / MINUTE} min${reason(failures)}`,
         observed,
       );
     }
