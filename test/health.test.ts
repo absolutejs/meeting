@@ -251,6 +251,36 @@ describe("staying in calls", () => {
     await end("disconnected");
     expect((await run("meeting_calls")).status).toBe("fail");
   });
+
+  test("an adapter's error mid-call counts, even with no one listening", async () => {
+    const { emit, source } = makeSource();
+    const meeting = await createMeeting({
+      sessionId: "secret-deal",
+      source,
+      stt: makeStt().stt,
+    });
+    // Before joining it's the join's to judge.
+    emit("error", { error: Object.assign(new Error("x"), { status: 401 }) });
+    expect((await run("meeting_calls")).status).toBe("pass");
+    await meeting.start();
+    emit("error", {
+      error: Object.assign(new Error("https://meet.example/secret"), {
+        status: 401,
+      }),
+    });
+    const result = await run("meeting_calls");
+    expect(result.status).toBe("fail");
+    expect(result.message).toBe(
+      "The assistant dropped out of a meeting: the provider refused the app's key",
+    );
+    expect(JSON.stringify(result)).not.toContain("secret");
+    clearMeetingHealthLog();
+    // A link that doesn't work is the caller's, not the call's.
+    emit("error", { error: Object.assign(new Error("x"), { status: 404 }) });
+    await meeting.stop();
+    emit("error", { error: Object.assign(new Error("x"), { status: 503 }) });
+    expect((await run("meeting_calls")).status).toBe("pass");
+  });
 });
 
 describe("transcription", () => {

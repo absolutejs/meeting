@@ -370,6 +370,11 @@ export const createMeeting = async (
     options.source.on("error", ({ error }) => {
       // Adapters report a failed leave as an event, not a rejection.
       if (leaving) leaveError ??= asError(error);
+      // Mid-call, an adapter's error (its key refused while checking on the
+      // call, a broken connection, frames it can't read) is the call's, and
+      // the app may not listen for it.
+      else if (joinedAt !== undefined && !closing)
+        recordMeetingFailure("calls", "source", error);
       emit("error", { error });
     }),
   );

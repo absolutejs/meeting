@@ -5,6 +5,19 @@
 		{
 			"changes": [
 				{
+					"kind": "fixed",
+					"summary": "An adapter's error event mid-call (its key refused while checking on the call, a broken voice connection, frames it can't read) now counts toward meeting_calls, keyed 'source', even when the app doesn't listen for errors. It used to be passed on only, so a revoked key mid-call was invisible to health. Errors before joining stay the join's, errors while leaving stay the leave's, and a link that doesn't work still never counts.",
+					"symbols": [
+						"createMeeting"
+					]
+				}
+			],
+			"date": "2026-12-23",
+			"version": "0.0.1-beta.19"
+		},
+		{
+			"changes": [
+				{
 					"detail": "The optional `@absolutejs/health` peer now accepts 0.7 (`>=0.6.0 <0.8.0`), so apps on the current health release no longer get a peer warning. The health checks are tested against 0.7.0.",
 					"kind": "changed",
 					"summary": "Works with @absolutejs/health 0.7"
