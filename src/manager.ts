@@ -61,15 +61,7 @@ export const createMeetingManager = (
   const start = async (
     input: MeetingSourceFactoryInput,
   ): Promise<MeetingSession> => {
-    const existing = active.get(input.sessionId);
-    if (existing !== undefined) {
-      if (existing.target !== input.target) {
-        throw new Error(
-          `meeting session ${input.sessionId} is already bound to a different target`,
-        );
-      }
-      return existing.meeting;
-    }
+    // Active sessions include joins that have not finished starting yet.
     const inFlight = pending.get(input.sessionId);
     if (inFlight !== undefined) {
       if (inFlight.target !== input.target) {
@@ -80,6 +72,15 @@ export const createMeetingManager = (
       return inFlight.promise;
     }
 
+    const existing = active.get(input.sessionId);
+    if (existing !== undefined) {
+      if (existing.target !== input.target) {
+        throw new Error(
+          `meeting session ${input.sessionId} is already bound to a different target`,
+        );
+      }
+      return existing.meeting;
+    }
     const create = (async () => {
       const source = await (async () => options.source(input))().catch(
         (error: unknown) => {

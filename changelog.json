@@ -5,6 +5,20 @@
 		{
 			"changes": [
 				{
+					"kind": "fixed",
+					"summary": "Wait for pending joins on retry. Pace buffer chunks on complete sample boundaries and reject partial frames and invalid cadence.",
+					"symbols": [
+						"createMeetingManager",
+						"createBufferMeetingSource"
+					]
+				}
+			],
+			"date": "2026-12-29",
+			"version": "0.0.1-beta.21"
+		},
+		{
+			"changes": [
+				{
 					"kind": "added",
 					"summary": "Ship offline meeting diagnostics through the ./diagnostics export for Doctor 0.147.0 and later."
 				}
