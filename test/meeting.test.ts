@@ -296,3 +296,52 @@ test("turn and end listeners retain their subscription context across adapter ca
     "end:subscriber",
   ]);
 });
+
+test("retry during source startup sees the same failed join", async () => {
+  const began = Promise.withResolvers<void>();
+  const wait = Promise.withResolvers<void>();
+  const manager = createMeetingManager({
+    stt: silentStt,
+    source: () => ({
+      ...createBufferMeetingSource({ format, pcm: new Uint8Array() }),
+      start: async () => {
+        began.resolve();
+        await wait.promise;
+        throw Error("join failed");
+      },
+    }),
+  });
+  const input = { target: "a", sessionId: "one" };
+  const first = manager.start(input);
+  await began.promise;
+  const retry = manager.start(input);
+  const results = Promise.allSettled([first, retry]);
+  wait.resolve();
+  expect((await results).map((x) => x.status)).toEqual([
+    "rejected",
+    "rejected",
+  ]);
+  expect(manager.list()).toHaveLength(0);
+});
+test("buffer pacing keeps stereo sample frames intact at 44100 Hz", async () => {
+  const source = createBufferMeetingSource({
+    format: { ...format, channels: 2, sampleRateHz: 44100 },
+    chunkMs: 2,
+    pcm: new Uint8Array(708),
+  });
+  const lengths: number[] = [];
+  const done = Promise.withResolvers<void>();
+  source.on("audio", ({ chunk }) => lengths.push(chunk.byteLength));
+  source.on("end", () => done.resolve());
+  await source.start();
+  await done.promise;
+  expect(lengths).toEqual([352, 352, 4]);
+});
+test("reject incomplete buffer frames and nonpositive cadence", () => {
+  expect(() =>
+    createBufferMeetingSource({ format, pcm: new Uint8Array(1) }),
+  ).toThrow();
+  expect(() =>
+    createBufferMeetingSource({ format, chunkMs: 0, pcm: new Uint8Array(2) }),
+  ).toThrow();
+});

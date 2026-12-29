@@ -29,6 +29,15 @@ export const createBufferMeetingSource = (
   options: BufferMeetingSourceOptions,
 ): MeetingSource => {
   const chunkMs = options.chunkMs ?? 40;
+  if (
+    !Number.isFinite(chunkMs) ||
+    chunkMs <= 0 ||
+    !Number.isSafeInteger(options.format.sampleRateHz) ||
+    options.format.sampleRateHz <= 0 ||
+    ![1, 2].includes(options.format.channels) ||
+    options.pcm.byteLength % bytesPerSample(options.format) !== 0
+  )
+    throw Error("Invalid buffer cadence or incomplete audio frame");
   const { emit, on } = createEmitter<MeetingSourceEventMap>([
     "audio",
     "chat",
@@ -45,22 +54,21 @@ export const createBufferMeetingSource = (
       for (const participant of options.participants ?? []) {
         emit("participant", { participant });
       }
-      const chunkBytes = Math.max(
-        2,
-        Math.round(
-          (bytesPerSample(options.format) *
-            options.format.sampleRateHz *
-            chunkMs) /
-            1000,
-        ),
+      const stride = bytesPerSample(options.format);
+      const framesPerChunk = Math.max(
+        1,
+        (options.format.sampleRateHz * chunkMs) / 1000,
       );
       void (async () => {
+        // Round cumulative frame boundaries so fractional rates do not drift.
         for (
-          let off = 0;
+          let off = 0, tick = 1;
           off < options.pcm.length && !stopped;
-          off += chunkBytes
+          tick++
         ) {
-          emit("audio", { chunk: options.pcm.subarray(off, off + chunkBytes) });
+          const next = Math.round(tick * framesPerChunk) * stride;
+          emit("audio", { chunk: options.pcm.subarray(off, next) });
+          off = next;
           await new Promise((resolve) => setTimeout(resolve, chunkMs));
         }
         if (!stopped) emit("end", { reason: "buffer-complete" });
