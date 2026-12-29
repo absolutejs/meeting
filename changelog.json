@@ -5,6 +5,16 @@
 		{
 			"changes": [
 				{
+					"kind": "added",
+					"summary": "Ship offline meeting diagnostics through the ./diagnostics export for Doctor 0.147.0 and later."
+				}
+			],
+			"date": "2026-12-29",
+			"version": "0.0.1-beta.20"
+		},
+		{
+			"changes": [
+				{
 					"kind": "fixed",
 					"summary": "An adapter's error event mid-call (its key refused while checking on the call, a broken voice connection, frames it can't read) now counts toward meeting_calls, keyed 'source', even when the app doesn't listen for errors. It used to be passed on only, so a revoked key mid-call was invisible to health. Errors before joining stay the join's, errors while leaving stay the leave's, and a link that doesn't work still never counts.",
 					"symbols": [
