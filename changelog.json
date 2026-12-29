@@ -5,6 +5,19 @@
 		{
 			"changes": [
 				{
+					"kind": "added",
+					"summary": "Check meeting buffer formats, source factories, transcription, session calls, language strategy and health settings in Doctor.",
+					"symbols": [
+						"createMeetingManager"
+					]
+				}
+			],
+			"date": "2026-12-29",
+			"version": "0.0.1-beta.22"
+		},
+		{
+			"changes": [
+				{
 					"kind": "fixed",
 					"summary": "Wait for pending joins on retry. Pace buffer chunks on complete sample boundaries and reject partial frames and invalid cadence.",
 					"symbols": [
